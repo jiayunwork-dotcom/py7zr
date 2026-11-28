@@ -178,11 +178,24 @@ SevenZipFile Object
    encrypted archive. Otherwise return `False`
 
 
-.. py:method:: SevenZipFile.extractall(path=None, recursive=True, *, progress_callback, factory)
+.. py:method:: SevenZipFile.extractall(path=None, recursive=True, *, progress_callback, factory, transaction=False)
 
    Extract all members from the archive to current working directory.
 
-.. py:method:: SevenZipFile.extract(path=None, targets=None, recursive=True, *, progress_callback, factory)
+   When ``transaction`` is True, the extraction is all-or-nothing: every
+   selected member is decoded and verified into a private staging area
+   first, and published into ``path`` (which must be an existing plain
+   directory) only when the whole batch succeeds.  On any failure, such
+   as a CRC error, a wrong password or a truncated archive, the directory
+   is rolled back to its state before the call: overwritten regular files
+   get their bytes, mode and modification time back, and entries created
+   by the batch are removed.  The first version of transaction mode
+   supports plain files and directories on Linux/POSIX, rejects archives
+   with links, special files, absolute or ``.``/``..`` member names,
+   duplicated or conflicting targets and symbolic links on the target
+   path, and cannot be combined with ``factory``.
+
+.. py:method:: SevenZipFile.extract(path=None, targets=None, recursive=True, *, progress_callback, factory, transaction=False)
 
    Extract specified pathspec archived files to current working directory.
    'path' specifies a different directory to extract to.
@@ -221,6 +234,11 @@ SevenZipFile Object
 
    'factory' is an object to extract user specified object other than file system.
    When 'factory' specified, `path` is ignored. 'factory' object should implement Py7zIO interface.
+
+   When ``transaction`` is True, the selected members are delivered
+   all-or-nothing like in :meth:`extractall`; unselected members are never
+   written to disk (they are still consumed when required to decode solid
+   archives).
 
 .. code-block:: python
 

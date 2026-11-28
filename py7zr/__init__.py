@@ -22,6 +22,9 @@ from py7zr.exceptions import (
     DecompressionBombError,
     DecompressionError,
     PasswordRequired,
+    TransactionCancelled,
+    TransactionError,
+    TransactionValidationError,
     UnsupportedCompressionMethodError,
 )
 from py7zr.io import Py7zIO, WriterFactory
@@ -69,6 +72,9 @@ __all__ = [
     "Bad7zFile",
     "DecompressionBombError",
     "DecompressionError",
+    "TransactionError",
+    "TransactionValidationError",
+    "TransactionCancelled",
     "Py7zIO",
     "WriterFactory",
     "FILTER_LZMA",

@@ -86,6 +86,34 @@ class DecompressionBombError(ArchiveError):
     pass
 
 
+class TransactionError(ArchiveError):
+    """Base class for errors of transactional extraction."""
+
+    pass
+
+
+class TransactionValidationError(TransactionError):
+    """Exception raised when a transactional extraction batch is rejected.
+
+    The batch is rejected before any change is made to the target directory,
+    e.g. because of a bad member name, a member type other than a regular
+    file or directory, a duplicated target, a file/directory occupancy
+    conflict, or a symbolic link on the target path.
+    """
+
+    pass
+
+
+class TransactionCancelled(TransactionError):
+    """Exception raised when a transactional extraction is cancelled.
+
+    Cancellation is requested by an ExtractCallback.report_update() returning
+    False.  The target directory is rolled back to its state before the call.
+    """
+
+    pass
+
+
 class AbsolutePathError(Exception):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

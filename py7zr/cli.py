@@ -122,6 +122,12 @@ class Cli:
             action="store_true",
             help="Password protected archive(you will be asked a password).",
         )
+        extract_parser.add_argument(
+            "--transaction",
+            action="store_true",
+            help="Extract transactionally: deliver every selected member, or leave the\n"
+            "target directory unchanged on any failure (Linux/POSIX directories).",
+        )
         extract_parser.add_argument("--verbose", action="store_true", help="verbose output")
         create_parser = subparsers.add_parser("c")
         create_parser.set_defaults(func=self.run_create)
@@ -360,9 +366,16 @@ class Cli:
                     targets=args.files,
                     # Allow to provide directories and extract all files in them.
                     recursive=True,
+                    transaction=args.transaction,
                 )
             else:
-                a.extractall(path=args.odir, callback=cb)
+                a.extractall(path=args.odir, callback=cb, transaction=args.transaction)
+        except py7zr.exceptions.TransactionError as e:
+            print(f"Transactional extraction failed: {e} ABORT.")
+            return 1
+        except py7zr.exceptions.CrcError as e:
+            print(f"CRC error is detected in {e.filename}. ABORT.")
+            return 1
         except py7zr.exceptions.UnsupportedCompressionMethodError:
             print("Unsupported compression method is used in archive. ABORT.")
             return 1

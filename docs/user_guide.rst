@@ -126,11 +126,15 @@ Command-line options
 
    List files in a 7z file.
 
-.. option:: x <7z file> [<output_dir>] [--files <file1> ... <fileN>]
+.. option:: x <7z file> [<output_dir>] [--files <file1> ... <fileN>] [--transaction]
 
    Extract 7z file into target directory. If ``output_dir`` is specified,
    py7zr will extract files into the specified directory.
-   Use ``--files`` to extract only the specified archive members. 
+   Use ``--files`` to extract only the specified archive members.
+   Use ``--transaction`` to extract all-or-nothing: every selected member
+   is verified before anything is published, and on any failure the
+   target directory is rolled back to its state before the call
+   (Linux/POSIX directories).
 
 .. option:: c <7z file> <base_dir>
 

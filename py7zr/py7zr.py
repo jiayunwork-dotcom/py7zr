@@ -43,7 +43,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from multiprocessing import Process
 from shutil import ReadError
-from threading import Thread
+from threading import Event, Thread
 from typing import IO, TYPE_CHECKING, Any, BinaryIO, Protocol, TypedDict
 
 import multivolumefile
@@ -59,6 +59,8 @@ from py7zr.exceptions import (
     DecompressionError,
     InternalError,
     PasswordRequired,
+    TransactionCancelled,
+    TransactionValidationError,
     UnsupportedCompressionMethodError,
 )
 from py7zr.helpers import (
@@ -74,6 +76,13 @@ from py7zr.helpers import (
 from py7zr.io import MemIO, NullIO, WriterFactory
 from py7zr.member import FILE_ATTRIBUTE_UNIX_EXTENSION, MemberType
 from py7zr.properties import DEFAULT_FILTERS, FILTER_DEFLATE64, MAGIC_7Z, get_default_blocksize, get_memory_limit
+from py7zr.transaction import (
+    ExtractionTransaction,
+    _MemberSpec,
+    classify_member,
+    set_member_properties,
+    validate_member_name,
+)
 
 if TYPE_CHECKING:
     from typing_extensions import NotRequired
@@ -453,6 +462,7 @@ class SevenZipFile(contextlib.AbstractContextManager):
         self.dereference = dereference
         self.reporterd: Thread | None = None
         self.q: queue.Queue[Any] = queue.Queue()
+        self._cancel_event: Event | None = None
 
     def __enter__(self):
         return self
@@ -577,6 +587,7 @@ class SevenZipFile(contextlib.AbstractContextManager):
         callback: ExtractCallback | None = None,
         recursive: bool | None = False,
         writer_factory: WriterFactory | None = None,
+        transaction: bool = False,
     ) -> None:
         if callback is None:
             pass
@@ -585,6 +596,15 @@ class SevenZipFile(contextlib.AbstractContextManager):
             self.reporterd.start()
         else:
             raise ValueError("Callback specified is not an instance of subclass of py7zr.callbacks.ExtractCallback class")
+        # Reset per-call worker hooks used by the transactional mode.
+        self.worker.cancel_event = None
+        self.worker.deferred_events = None
+        self._cancel_event = None
+        if transaction:
+            if writer_factory is not None:
+                raise ValueError("Transaction mode does not support a writer factory.")
+            self._extract_with_transaction(path, targets, callback, recursive)
+            return
         target_files: list[tuple[pathlib.Path, FileInfoDict]] = []
         target_dirs: list[pathlib.Path] = []
         if path is not None:
@@ -681,20 +701,97 @@ class SevenZipFile(contextlib.AbstractContextManager):
             return
         # set file properties
         for outfilename, properties in target_files:
-            # mtime
-            lastwritetime = properties.get("lastwritetime")
-            if lastwritetime is not None:
-                lastmodified = ArchiveTimestamp(lastwritetime).totimestamp()
-                os.utime(str(outfilename), times=(lastmodified, lastmodified))
-            if os.name == "posix":
-                st_mode = properties["posix_mode"]
-                if st_mode is not None:
-                    outfilename.chmod(st_mode)
+            set_member_properties(outfilename, properties)
+        return None
+
+    def _extract_with_transaction(
+        self,
+        path: Any | None,
+        targets: Collection[str] | None,
+        callback: ExtractCallback | None,
+        recursive: bool | None,
+    ) -> None:
+        """Extract selected members all-or-nothing into an existing directory.
+
+        The batch is validated up front (bad names, links, special files,
+        duplicated or conflicting targets and symbolic links on the target
+        path reject the whole batch), decoded into a private staging tree,
+        and published only when every selected member has been verified.
+        Any failure rolls the target directory back to its pre-call state.
+        """
+        if path is None:
+            target_dir = pathlib.Path(os.getcwd())
+        else:
+            target_dir = pathlib.Path(path)
+            if not target_dir.is_absolute():
+                target_dir = pathlib.Path(os.getcwd()).joinpath(target_dir)
+        try:
+            st = os.lstat(target_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            raise TransactionValidationError(f"Target directory does not exist: {target_dir}")
+        if not stat.S_ISDIR(st.st_mode):
+            # lstat does not follow symlinks: a symbolic link target is
+            # rejected here as well as non-directory entries.
+            raise TransactionValidationError(f"Target path is not a plain directory: {target_dir}")
+        if targets is not None:
+            targets = set(targets)
+        members: list[_MemberSpec] = []
+        for f in self.files:
+            if targets is not None and recursive is False:
+                if f.filename not in targets:
+                    self.worker.register_filelike(f.id, None)
                     continue
-            # fallback: only set readonly if specified
-            if properties["readonly"] and not properties["is_directory"]:
-                ro_mask = 0o777 ^ (stat.S_IWRITE | stat.S_IWGRP | stat.S_IWOTH)
-                outfilename.chmod(outfilename.stat().st_mode & ro_mask)
+            elif targets is not None and recursive is True:
+                if f.filename not in targets and not any([f.filename.startswith(target) for target in targets]):
+                    self.worker.register_filelike(f.id, None)
+                    continue
+            # Selected members must be plain files or directories: links
+            # and special files reject the whole batch.
+            is_directory = classify_member(f)
+            segments = validate_member_name(f.filename)
+            members.append(_MemberSpec(segments, is_directory, f.file_properties(), f.id))
+        tx = ExtractionTransaction(target_dir)
+        self.q.put(("pre", None, None))
+        committed = False
+        try:
+            plan = tx.prepare(members)
+            for entry in plan.files:
+                self.worker.register_filelike(entry.member_id, entry.staging)
+            self.worker.deferred_events = []
+            self._cancel_event = Event()
+            self.worker.cancel_event = self._cancel_event
+            self.worker.max_extract_size = self.max_extract_size
+            if callback is not None:
+                self.worker.extract(
+                    self.fp,
+                    tx.tree,
+                    parallel=(not self.password_protected and not self._filePassed),
+                    q=self.q,
+                )
+                # Make sure the reporter consumed every progress message so
+                # that a cancellation requested by report_update() is seen.
+                self._drain_reporter_queue()
+            else:
+                self.worker.extract(
+                    self.fp,
+                    tx.tree,
+                    parallel=(not self.password_protected and not self._filePassed),
+                )
+            if self._cancel_event.is_set():
+                raise TransactionCancelled("Extraction cancelled by the callback.")
+            tx.commit()
+            committed = True
+        except BaseException:
+            tx.rollback()
+            raise
+        finally:
+            tx.cleanup()
+        if committed:
+            # Member completion and post-processing events are reported
+            # only after the whole batch has been committed.
+            for event in self.worker.deferred_events or []:
+                self.q.put(event)
+            self.q.put(("post", None, None))
         return None
 
     def _prepare_append(self, filters, password):
@@ -1020,13 +1117,22 @@ class SevenZipFile(contextlib.AbstractContextManager):
         *,
         callback: ExtractCallback | None = None,
         factory: WriterFactory | None = None,
+        transaction: bool = False,
     ) -> None:
         """Extract all members from the archive to the current working
         directory and set owner, modification time and permissions on
         directories afterward. ``path`` specifies a different directory
         to extract to.
+
+        When ``transaction`` is True, the extraction becomes all-or-nothing:
+        every member is decoded and verified into a staging area first and
+        published into ``path`` (which must be an existing plain directory)
+        only when the whole batch succeeds; on any failure the directory is
+        rolled back to its state before the call.  The first version of
+        transaction mode supports plain files and directories on
+        Linux/POSIX, and cannot be combined with ``factory``.
         """
-        self._extract(path=path, callback=callback, writer_factory=factory)
+        self._extract(path=path, callback=callback, writer_factory=factory, transaction=transaction)
 
     def extract(
         self,
@@ -1036,14 +1142,33 @@ class SevenZipFile(contextlib.AbstractContextManager):
         *,
         callback: ExtractCallback | None = None,
         factory: WriterFactory | None = None,
+        transaction: bool = False,
     ) -> None:
+        """Extract specified members from the archive into ``path``.
+
+        When ``transaction`` is True, the selected members are delivered
+        all-or-nothing like in :meth:`extractall`; unselected members are
+        never written to disk (they are still consumed when required to
+        decode solid archives).
+        """
         if not self._is_none_or_collection(targets):
             raise TypeError("Wrong argument type given.")
         # For interoperability with ZipFile, we strip any trailing slashes
         # This also matches the behavior of TarFile
         if targets is not None:
             targets = [remove_trailing_slash(target) for target in targets]
-        self._extract(path, targets, recursive=recursive, callback=callback, writer_factory=factory)
+        self._extract(path, targets, recursive=recursive, callback=callback, writer_factory=factory, transaction=transaction)
+
+    def _drain_reporter_queue(self) -> None:
+        """Wait until the reporter thread consumed every queued message.
+
+        Unlike Queue.join() this also returns when the reporter thread is
+        gone, e.g. when a callback raised an exception.
+        """
+        while self.q.unfinished_tasks > 0:
+            if self.reporterd is None or not self.reporterd.is_alive():
+                break
+            time.sleep(0.001)
 
     def reporter(self, callback: ExtractCallback) -> None:
         while True:
@@ -1057,7 +1182,10 @@ class SevenZipFile(contextlib.AbstractContextManager):
                 elif item[0] == "s":
                     callback.report_start(item[1], item[2])
                 elif item[0] == "u":
-                    callback.report_update(item[2])
+                    if callback.report_update(item[2]) is False and self._cancel_event is not None:
+                        # The callback asked to cancel: the worker checks
+                        # the event, stops and the batch is rolled back.
+                        self._cancel_event.set()
                 elif item[0] == "e":
                     callback.report_end(item[1], item[2])
                 elif item[0] == "pre":
@@ -1296,6 +1424,12 @@ class Worker:
         self.last_file_index = len(self.files) - 1
         self.max_extract_size: int | None = None
         self._total_extracted: int = 0
+        # Transactional extraction hooks: when cancel_event is set the
+        # worker stops decoding; when deferred_events is a list, member
+        # completion events are collected there instead of being reported,
+        # so that they can be replayed after the batch is committed.
+        self.cancel_event: Event | None = None
+        self.deferred_events: list[tuple[str, str, str]] | None = None
         if mp:
             self.concurrent: type[Thread | Process] = Process
         else:
@@ -1425,6 +1559,8 @@ class Worker:
         """
         just_check: list[ArchiveFile] = []
         for f in files:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise TransactionCancelled("Extraction cancelled by the callback.")
             if q is not None:
                 q.put(
                     (
@@ -1485,7 +1621,12 @@ class Worker:
                         with fileish.open() as ofp:
                             pass
             if q is not None:
-                q.put(("e", str(f.filename), str(f.uncompressed)))
+                if self.deferred_events is not None:
+                    # Transactional mode: completion is reported only after
+                    # the whole batch has been committed.
+                    self.deferred_events.append(("e", str(f.filename), str(f.uncompressed)))
+                else:
+                    q.put(("e", str(f.filename), str(f.uncompressed)))
         if not skip_notarget:
             # delayed execution of crc check.
             self._check(fp, just_check, src_end)
@@ -1532,6 +1673,8 @@ class Worker:
         previous_update_at = time.time()
         decompressed_bytes = 0
         while out_remaining > 0:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise TransactionCancelled("Extraction cancelled by the callback.")
             src_pos = fp.tell()
             tmp = decompressor.decompress(fp, min(out_remaining, max_block_size))
             if len(tmp) > 0:

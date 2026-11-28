@@ -9,6 +9,27 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+Added
+-----
+
+* Add an optional transactional extraction mode.  When ``transaction=True``
+  is passed to :meth:`SevenZipFile.extract` or :meth:`SevenZipFile.extractall`,
+  or ``--transaction`` is given to the ``x`` command, the selected members
+  are delivered all-or-nothing into an existing directory: every member is
+  decoded and verified into a private staging area first and published only
+  when the whole batch succeeds.  On any failure (CRC error, wrong
+  password, truncated archive, or an error while writing or publishing)
+  the directory is rolled back to its state before the call, restoring
+  bytes, mode and modification time of overwritten files and removing
+  newly created entries.  The batch is rejected up front for absolute,
+  backslashed or ``.``/``..`` member names, duplicated or conflicting
+  targets, link or special-file members, and symbolic links on the target
+  path.  ``ExtractCallback.report_update`` may return ``False`` to cancel
+  the batch, and ``report_end``/``report_postprocess`` are emitted only
+  after the batch is committed.  Concurrent transactions on the same
+  directory are serialized.  The first version supports plain files and
+  directories on Linux/POSIX.
+
 `v1.1.4`_
 =========
 
