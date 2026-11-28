@@ -23,6 +23,7 @@
 #
 import functools
 import io
+import lzma
 import operator
 import os
 import struct
@@ -33,10 +34,17 @@ from operator import and_, or_
 from struct import pack, unpack
 from typing import Any, BinaryIO
 
-from py7zr.compressor import SevenZipCompressor, SevenZipDecompressor
+from py7zr.compressor import SevenZipCompressor, SevenZipDecompressor, SupportedMethods
 from py7zr.exceptions import Bad7zFile
 from py7zr.helpers import ArchiveTimestamp, calculate_crc32
-from py7zr.properties import DEFAULT_FILTERS, MAGIC_7Z, PROPERTY
+from py7zr.properties import (
+    DEFAULT_FILTERS,
+    FILTER_DELTA,
+    FILTER_LZMA,
+    FILTER_LZMA2,
+    MAGIC_7Z,
+    PROPERTY,
+)
 
 MAX_LENGTH = 65536
 MAX_NUMSTREAMS = 65536
@@ -50,6 +58,11 @@ MAX_SUBSTREAMS = 1 << 23  # summed over every folder
 MAX_CODERS = 64  # 7-Zip's k_Scan_NumCoders_MAX
 MAX_CODER_STREAMS = 64  # 7-Zip's k_Scan_NumCodersStreams_in_Folder_MAX
 MAX_CODER_PROPERTIES = 1 << 20
+# Upper bound for the LZMA dictionary used to decode an encoded header.  A
+# header is small metadata, so capping its decoder dictionary keeps the open()
+# memory footprint independent of the (potentially huge) dictionary recorded
+# by the writing tool; the decoded header itself is always far smaller.
+HEADER_DECODER_MAX_DICT_SIZE = 1 << 16  # 64 KiB
 MAX_HEADER_SIZE = 1 << 28  # decoded size of an encoded header
 P7ZIP_MAJOR_VERSION = b"\x00"
 P7ZIP_MINOR_VERSION = b"\x04"
@@ -522,11 +535,18 @@ class Folder:
     def is_simple(self, coder):
         return coder["numinstreams"] == 1 and coder["numoutstreams"] == 1
 
-    def get_decompressor(self, packsize: int, reset: bool = False) -> SevenZipDecompressor:
+    def get_decompressor(self, packsize: int, reset: bool = False, max_dict_size: int | None = None) -> SevenZipDecompressor:
         if self.decompressor is not None and not reset:
             return self.decompressor
         else:
-            self.decompressor = SevenZipDecompressor(self.coders, packsize, self.unpacksizes, self.crc, self.password)
+            self.decompressor = SevenZipDecompressor(
+                self.coders,
+                packsize,
+                self.unpacksizes,
+                self.crc,
+                self.password,
+                max_dict_size=max_dict_size,
+            )
             return self.decompressor
 
     def get_compressor(self) -> SevenZipCompressor:
@@ -625,10 +645,26 @@ class UnpackInfo:
         #   assert self.datastreamidx is not None
         #   write_uint64(file, self.datastreamidx)
         write_byte(file, PROPERTY.CODERS_UNPACK_SIZE)
+        # One unpack size per coder output stream, in the same order the read
+        # side (_retrieve_coders_info) consumes them.  A parsed folder already
+        # carries one entry per coder; a freshly built single-coder folder only
+        # carries the final size, so expand it to match its coder count.
         for folder in self.folders:
-            for s in folder.unpacksizes:
+            sizes = list(folder.unpacksizes)
+            expected = sum(c.get("numoutstreams", 1) for c in folder.coders)
+            if len(sizes) == 1 and expected > 1:
+                # Intermediate stages inherit the final size where no separate
+                # value was tracked; the last value is the real output size.
+                sizes = [sizes[0]] * (expected - 1) + sizes
+            for s in sizes:
                 write_uint64(file, s)
-        # FIXME: write CRCs here.
+        # Folder-level CRCs.  The read side (_retrieve_coders_info) expects this
+        # property whenever folders carry a digest; omitting it truncated the
+        # encoded-header StreamsInfo of header-encrypted archives.
+        if functools.reduce(or_, (folder.digestdefined for folder in self.folders), False):
+            write_byte(file, PROPERTY.CRC)
+            write_boolean(file, [folder.digestdefined for folder in self.folders], all_defined=True)
+            write_crcs(file, [folder.crc if folder.crc is not None else 0 for folder in self.folders])
         write_byte(file, PROPERTY.END)
 
 
@@ -1009,6 +1045,17 @@ class Header:
         self.password: str | None = None
         self._initialized: bool = False
         self.filters: list[dict[str, int]] | None = None
+        # Encryption state of the *header itself*, as observed while reading.
+        # header_encryption is True when the encoded header folder ends with a
+        # 7zAES coder; header_coders keeps the parsed header folder so a rewrite
+        # reproduces the exact coder chain (including any LZMA stage) instead of
+        # silently falling back to a default filter and writing a plain header.
+        self.header_encryption: bool = False
+        self.header_coders: list[dict[str, Any]] | None = None
+        # Whether the on-disk next header was an encoded header folder.  A raw
+        # HEADER property (set_encoded_header_mode(False)) leaves this False so a
+        # rewrite keeps the same raw shape instead of upgrading it to encoded.
+        self.header_encoded: bool = False
 
     @classmethod
     def retrieve(cls, fp: BinaryIO, buffer: BytesIO, start_pos: int, password=None):
@@ -1037,6 +1084,16 @@ class Header:
         streams = HeaderStreamsInfo.retrieve(buffer)
         if not streams.packinfo.packsizes or not streams.unpackinfo.folders:
             raise Bad7zFile("encoded header without packed stream")
+        # Remember how the header was encoded.  The outermost coder of the header
+        # folder decides whether the next-header bytes on disk are AES encrypted.
+        self.header_encoded = True
+        header_folders = streams.unpackinfo.folders
+        self.header_coders = [dict(coder) for coder in header_folders[0].coders]
+        self.header_encryption = any(
+            SupportedMethods.is_crypto_id(SupportedMethods.get_filter_id(coder))
+            for coder in self.header_coders
+            if SupportedMethods.get_filter_id(coder) is not None
+        )
         buffer2 = io.BytesIO()
         src_start = self._start_pos
         decoded_size = 0
@@ -1052,7 +1109,12 @@ class Header:
             folder.password = password
             src_start += streams.packinfo.packpos
             fp.seek(src_start, 0)
-            decompressor = folder.get_decompressor(compressed_size)
+            # Bound the decoder dictionary: an encoded header is bounded by
+            # MAX_HEADER_SIZE and typically only a few hundred bytes, so it never
+            # needs a multi-megabyte LZMA dictionary.  This keeps opening an
+            # archive with a large writing-time dictionary memory-bounded.
+            dict_cap = max(HEADER_DECODER_MAX_DICT_SIZE, uncompressed_size)
+            decompressor = folder.get_decompressor(compressed_size, max_dict_size=dict_cap)
             remaining = uncompressed_size
             folder_data = bytearray()
             while remaining > 0:
@@ -1091,6 +1153,7 @@ class Header:
         headerstreams.packinfo.packpos = packpos
         headerstreams.packinfo.enable_digests = False
         folder.crc = raw_crc
+        folder.digestdefined = True
         folder.unpacksizes = [raw_header_len]
         compressor = folder.get_compressor()
         buf.seek(0, 0)
@@ -1107,14 +1170,40 @@ class Header:
         digest = crcfile.digest
         return startpos, digest
 
-    def write(self, file: BinaryIO, afterheader: int, encoded=True, encrypted=False):
+    def _header_filters(self) -> list[dict[str, Any]] | None:
+        """Rebuild compressor filters from the header folder coders observed on
+        disk.  This is what lets a rewrite keep an LZMA+7zAES header folder
+        instead of replacing it with the library default.
+
+        Folder coders are stored outer-coder first (7zAES at index 0), while
+        SevenZipCompressor takes filters inner-stage first with the crypto
+        coder last, so the order has to be reversed here.
+        """
+        if not self.header_coders:
+            return None
+        filters: list[dict[str, Any]] = []
+        for coder in reversed(self.header_coders):
+            filter_id = SupportedMethods.get_filter_id(coder)
+            if filter_id is None:
+                return None
+            spec: dict[str, Any] = {"id": filter_id}
+            props = coder.get("properties")
+            if filter_id in (FILTER_LZMA, FILTER_LZMA2, FILTER_DELTA) and props is not None:
+                spec.update(lzma._decode_filter_properties(filter_id, props))  # type: ignore
+            filters.append(spec)
+        return filters
+
+    def write(self, file: BinaryIO, afterheader: int, encoded=True, encrypted=False, filters=None):
         startpos = file.tell()
         if encrypted:
-            filters = DEFAULT_FILTERS.ENCRYPTED_HEADER_FILTER
-            startpos, headercrc = self._encode_header(file, afterheader, filters)
+            # Prefer the exact coder chain read from the source header; only
+            # fall back to the default AES-only header filter for archives that
+            # were never encoded in the first place.
+            chosen_filters = filters or self._header_filters() or DEFAULT_FILTERS.ENCRYPTED_HEADER_FILTER
+            startpos, headercrc = self._encode_header(file, afterheader, chosen_filters)
         elif encoded:
-            filters = DEFAULT_FILTERS.ENCODED_HEADER_FILTER
-            startpos, headercrc = self._encode_header(file, afterheader, filters)
+            chosen_filters = filters or DEFAULT_FILTERS.ENCODED_HEADER_FILTER
+            startpos, headercrc = self._encode_header(file, afterheader, chosen_filters)
         else:
             crcfile = WriteWithCrc(file)
             write_byte(crcfile, PROPERTY.HEADER)

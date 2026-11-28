@@ -50,6 +50,7 @@ from py7zr.properties import (
     PRESET_EXTREME,
 )
 from py7zr.py7zr import ArchiveInfo, FileInfo, SevenZipFile, is_7zfile, pack_7zarchive, unpack_7zarchive
+from py7zr.rotation import rotate_password
 from py7zr.version import __version__
 
 __copyright__ = "Copyright (C) 2019-2021 Hiroshi Miura"
@@ -92,4 +93,5 @@ __all__ = [
     "CHECK_NONE",
     "PRESET_DEFAULT",
     "PRESET_EXTREME",
+    "rotate_password",
 ]

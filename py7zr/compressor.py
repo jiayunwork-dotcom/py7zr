@@ -597,12 +597,17 @@ class SevenZipDecompressor:
         crc: int | None,
         password: str | None = None,
         blocksize: int | None = None,
+        max_dict_size: int | None = None,
     ) -> None:
         self.input_size = packsize
         self.unpacksizes = unpacksizes
         self.consumed: int = 0
         self.crc = crc
         self.digest: int = 0
+        # Optional upper bound on the LZMA dictionary.  Used when decoding small
+        # encoded headers so a 16 MiB writing default does not force a 16 MiB
+        # decoder allocation for a header of only a few hundred bytes.
+        self.max_dict_size = max_dict_size
         if blocksize:
             self.block_size: int = blocksize
         else:
@@ -751,7 +756,15 @@ class SevenZipDecompressor:
             if filter_id == FILTER_LZMA:
                 lzma1 = True
             if properties is not None:
-                filters[:0] = [lzma._decode_filter_properties(filter_id, properties)]  # type: ignore
+                decoded = lzma._decode_filter_properties(filter_id, properties)  # type: ignore
+                if (
+                    self.max_dict_size is not None
+                    and filter_id in (FILTER_LZMA, FILTER_LZMA2)
+                    and decoded.get("dict_size", 0) > self.max_dict_size
+                ):
+                    decoded["dict_size"] = self.max_dict_size
+                    decoded.pop("preset", None)
+                filters[:0] = [decoded]
             else:
                 filters[:0] = [{"id": filter_id}]
         if lzma1:
