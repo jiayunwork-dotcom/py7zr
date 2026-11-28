@@ -1,4 +1,5 @@
 import base64
+import io
 import lzma
 import os
 import pathlib
@@ -168,6 +169,224 @@ def test_digests_data_corrupted():
         with py7zr.SevenZipFile(arcfile) as archive:
             archive.testzip()
     assert archive.fp.closed
+
+
+@pytest.mark.files
+def test_solid_testzip_repeated():
+    """A solid folder shares one decoder across members; re-checking must rebuild
+    decoder state instead of stalling on the already-consumed packed stream."""
+    arcfile = os.path.join(testdata_path, "solid.7z")
+    with py7zr.SevenZipFile(arcfile) as archive:
+        assert archive.testzip() is None
+        # second pass on the very same object used to raise Bad7zFile
+        assert archive.testzip() is None
+        assert archive.test() is None
+        assert archive.testzip() is None
+
+
+@pytest.mark.files
+def test_multi_block_testzip_repeated():
+    arcfile = os.path.join(testdata_path, "copy.7z")
+    with py7zr.SevenZipFile(arcfile) as archive:
+        assert archive.testzip() is None
+        assert archive.testzip() is None
+        assert archive.test() is None
+        assert archive.testzip() is None
+
+
+@pytest.mark.files
+def test_empty_archive_tests():
+    """An empty archive has no packed streams; both checks succeed trivially."""
+    arcfile = os.path.join(testdata_path, "empty.7z")
+    with py7zr.SevenZipFile(arcfile) as archive:
+        assert archive.test() is None
+        assert archive.testzip() is None
+        # repeatable without a reset, like any other archive
+        assert archive.test() is None
+        assert archive.testzip() is None
+
+
+class _NamedSeekable(io.RawIOBase):
+    """Seekable binary stream wrapper that deliberately exposes no file name,
+    mimicking a caller-supplied in-memory stream."""
+
+    def __init__(self, raw: bytes):
+        self._buf = BytesIO(raw)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._buf.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._buf.tell()
+
+    def close(self) -> None:
+        self._buf.close()
+
+    @property
+    def name(self):
+        # Raising AttributeError keeps getattr(fp, "name", None) at None,
+        # which is exactly the nameless-stream condition the library must handle.
+        raise AttributeError("name")
+
+
+@pytest.mark.files
+@pytest.mark.parametrize("arcname", ["solid.7z", "copy.7z", "empty.7z"])
+def test_testzip_from_nameless_seekable_stream(arcname):
+    raw = open(os.path.join(testdata_path, arcname), "rb").read()
+    stream = _NamedSeekable(raw)
+    assert not hasattr(stream, "name")
+    with py7zr.SevenZipFile(stream) as archive:
+        assert archive.testzip() is None
+        assert archive.testzip() is None
+        assert archive.test() is None
+    # the caller owns the stream: py7zr must keep it open and never reopen by name
+    assert not stream.closed
+
+
+@pytest.mark.files
+def test_testzip_nameless_stream_multi_block_does_not_reopen():
+    raw = open(os.path.join(testdata_path, "copy.7z"), "rb").read()
+    stream = _NamedSeekable(raw)
+    with py7zr.SevenZipFile(stream) as archive:
+        # multi-folder archive used to raise InternalError from the parallel path
+        assert archive.testzip() is None
+    assert not stream.closed
+
+
+@pytest.mark.files
+def test_checks_restore_stream_position_and_keep_it_open():
+    raw = open(os.path.join(testdata_path, "solid.7z"), "rb").read()
+    stream = _NamedSeekable(raw)
+    archive = py7zr.SevenZipFile(stream)
+    position = stream.tell()
+    try:
+        assert archive.test() is None
+        assert stream.tell() == position
+        assert archive.testzip() is None
+        assert stream.tell() == position
+        assert archive.testzip() is None
+        assert stream.tell() == position
+    finally:
+        archive.close()
+    assert not stream.closed
+
+
+@pytest.mark.files
+def test_testzip_exception_restores_stream_position():
+    arcfile = os.path.join(testdata_path, "data_corrupted.7z")
+    stream = _NamedSeekable(open(arcfile, "rb").read())
+    archive = py7zr.SevenZipFile(stream)
+    position = stream.tell()
+    with pytest.raises(lzma.LZMAError):
+        archive.testzip()
+    # the source must be parked back where it was, and remain usable/open
+    assert stream.tell() == position
+    assert not stream.closed
+    assert archive.test() is None
+    assert stream.tell() == position
+    archive.close()
+    assert not stream.closed
+
+
+@pytest.mark.files
+def test_checks_equivalent_to_fresh_object_and_extraction_still_works(tmp_path):
+    arcfile = os.path.join(testdata_path, "solid.7z")
+    with py7zr.SevenZipFile(arcfile) as fresh:
+        fresh.extractall(tmp_path / "fresh")
+    with py7zr.SevenZipFile(arcfile) as archive:
+        archive.test()
+        archive.testzip()
+        archive.test()
+        archive.testzip()
+        # extraction after checks must produce the same payload as a fresh object
+        archive.extractall(tmp_path / "checked")
+    assert _dirs_equal(tmp_path / "fresh", tmp_path / "checked")
+
+
+@pytest.mark.files
+def test_extract_after_check_then_extract_again(tmp_path):
+    """Full extraction on both sides of checks must stay equivalent to a
+    freshly opened object, including on solid and multi-block archives."""
+    for arcname in ("solid.7z", "copy.7z"):
+        arcfile = os.path.join(testdata_path, arcname)
+        root = tmp_path / arcname
+        with py7zr.SevenZipFile(arcfile) as fresh:
+            fresh.extractall(root / "fresh")
+        with py7zr.SevenZipFile(arcfile) as archive:
+            archive.extractall(root / "first")
+            assert archive.testzip() is None
+            assert archive.test() is None
+            archive.extractall(root / "second")
+        assert _dirs_equal(root / "fresh", root / "first")
+        assert _dirs_equal(root / "fresh", root / "second")
+
+
+@pytest.mark.files
+def test_targeted_extract_reset_then_check(tmp_path):
+    """The pre-existing reset() contract between extraction passes still
+    applies; after reset the checks work and extraction remains usable."""
+    arcfile = os.path.join(testdata_path, "solid.7z")
+    with py7zr.SevenZipFile(open(arcfile, "rb")) as archive:
+        for target in archive.getnames():
+            archive.extract(targets=[target], factory=py7zr.io.NullIOFactory())
+            archive.reset()
+        assert archive.testzip() is None
+        archive.reset()
+        archive.extractall(tmp_path / "out")
+    assert (tmp_path / "out").rglob("*")
+
+
+def _dirs_equal(left: pathlib.Path, right: pathlib.Path) -> bool:
+    left_files = {p.relative_to(left): p.read_bytes() for p in left.rglob("*") if p.is_file()}
+    right_files = {p.relative_to(right): p.read_bytes() for p in right.rglob("*") if p.is_file()}
+    return left_files == right_files
+
+
+@pytest.mark.files
+def test_crc_corrupted_testzip_member_name_repeated():
+    arcfile = os.path.join(testdata_path, "crc_corrupted.7z")
+    with py7zr.SevenZipFile(arcfile) as archive:
+        bad = archive.testzip()
+        assert bad == "src/scripts/py7zr"
+        # locating the bad member does not consume decoder state permanently
+        assert archive.testzip() == bad
+        # packed streams carry no CRC here, so test() independently reports None
+        assert archive.test() is None
+
+
+@pytest.mark.api
+def test_test_packed_stream_crc_roundtrip(tmp_path):
+    """test() reads only the declared packed-stream CRCs. An archive built with
+    pack digests enabled returns True; flipping a payload byte returns False."""
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "a.txt").write_bytes(b"hello world\n" * 64)
+    target = tmp_path / "packcrc.7z"
+    with py7zr.SevenZipFile(target, "w") as archive:
+        archive.set_encoded_header_mode(False)
+        archive.writeall(source, "src")
+        archive.header.main_streams.packinfo.enable_digests = True
+    with py7zr.SevenZipFile(target) as archive:
+        assert archive.test() is True
+        assert archive.test() is True  # repeatable on the same object
+        assert archive.testzip() is None
+    # corrupt a byte inside the packed payload (after the 32-byte signature header)
+    corrupted = tmp_path / "packcrc_bad.7z"
+    raw = bytearray(target.read_bytes())
+    raw[40] ^= 0xFF
+    corrupted.write_bytes(bytes(raw))
+    with py7zr.SevenZipFile(corrupted) as archive:
+        assert archive.test() is False
+        assert archive.test() is False
 
 
 @pytest.mark.unit

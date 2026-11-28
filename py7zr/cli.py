@@ -292,7 +292,11 @@ class Cli:
             file.write("Solid = {}\n".format("+"))
         else:
             file.write("Solid = {}\n".format("-"))
-        file.write(f"Blocks = {len(archive.header.main_streams.unpackinfo.folders)}\n")
+        if archive.header.main_streams is None:
+            # An empty archive has no packed-stream blocks.
+            file.write("Blocks = 0\n")
+        else:
+            file.write(f"Blocks = {len(archive.header.main_streams.unpackinfo.folders)}\n")
 
     def run_test(self, args):
         target = args.arcfile
@@ -306,10 +310,16 @@ class Cli:
                 file.write(f"Testing archive: {a.filename}\n")
                 self.print_archiveinfo(archive=a, file=file)
                 file.write("\n")
-                if a.testzip() is None:
+                # testzip() is the single source of truth for the exit code:
+                # None means every member (or an empty archive) verified fine,
+                # a returned name is a member CRC mismatch, and decoding
+                # exceptions propagate to the handlers below.
+                bad_member = a.testzip()
+                if bad_member is None:
                     file.write("Everything is Ok\n")
                     return 0
                 else:
+                    file.write(f"CRC error in member: {bad_member}\n")
                     file.write("Bad 7zip file\n")
                     return 1
             except py7zr.exceptions.Bad7zFile:

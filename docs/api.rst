@@ -305,16 +305,26 @@ SevenZipFile Object
 
 .. py:method:: SevenZipFile.test()
 
-   Read all the archive file and check a packed CRC.
-   Return ``True`` if CRC check passed, and return ``False`` when detect defeat,
-   or return ``None`` when the archive don't have a CRC record.
+   Read the packed (compressed) streams and check their CRC32 records.
+   Return ``True`` if every declared packed CRC matches, and ``False`` when
+   a mismatch is detected. Return ``None`` when the archive stores no packed
+   CRC record (including an empty archive). Only compressed data is read;
+   nothing is decompressed or written to disk. The method can be called
+   repeatedly and interleaved with :meth:`testzip`, and leaves the source
+   stream at the position it had before the call.
 
 
 .. py:method:: SevenZipFile.testzip()
 
-    Read all the files in the archive and check their CRCs.
-    Return the name of the first bad file, or else return ``None``.
-    When the archive don't have a CRC record, it return ``None``.
+    Decompress every member into a null sink and check the members' CRCs.
+    Return the name of the first member whose content CRC does not match, or
+    ``None`` when every member verifies, including an empty archive which has
+    no members to check. When a member has no CRC record it is skipped. A
+    decoding failure (such as corrupted compressed data) is raised as the
+    original exception type. The method can be called repeatedly and
+    interleaved with :meth:`test` on the same object; each call is
+    independent, restores the source stream position afterwards, and does not
+    affect a later extraction.
 
 
 .. py:method:: SevenZipFile.write(filename, arcname=None)

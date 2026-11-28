@@ -9,6 +9,30 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 =============
 
+Fixed
+-----
+
+* ``SevenZipFile.test()`` and ``SevenZipFile.testzip()`` can now be called
+  repeatedly and interleaved on the same opened archive, including solid
+  archives whose members share one decoder. Each check rebuilds the worker
+  and decoder state from the stream positions parsed from the header, so the
+  result matches a check run on a freshly opened object instead of stalling
+  with a decompression error on the second call.
+* Integrity checks on a multi-block archive opened from a seekable stream
+  without a file name no longer fail; the given stream is consumed
+  sequentially and is never reopened or closed by the library.
+* Both checks now accept a legal empty archive: ``test()`` returns ``None``
+  and ``testzip()`` returns ``None``, and the ``t`` command reports zero
+  blocks and exits successfully.
+* ``test()`` computes each packed-stream boundary from the header's
+  ``packpositions`` rather than accumulating sizes from a single base offset.
+* After a check returns, or raises while reading, the source stream is
+  restored to the position it had before the call and subsequent extraction
+  produces the same result as on an unchecked object. Nothing is buffered to
+  disk and the archive is read in configured-size chunks only.
+* The ``t`` command now exits non-zero and names the offending member when a
+  member CRC mismatch is found.
+
 `v1.1.4`_
 =========
 

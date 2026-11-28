@@ -207,6 +207,51 @@ Everything is Ok
 
 
 @pytest.mark.cli
+def test_cli_test_empty_archive(capsys):
+    arcfile = os.path.join(testdata_path, "empty.7z")
+    expected = """Testing archive: {}
+--
+Path = {}
+Type = 7z
+Physical Size = 32
+Headers Size = 32
+Method ={space}
+Solid = -
+Blocks = 0
+
+Everything is Ok
+""".format(arcfile, arcfile, space=" ")
+    cli = py7zr.cli.Cli()
+    result = cli.run(["t", arcfile])
+    out, err = capsys.readouterr()
+    assert result == 0
+    assert out == expected
+
+
+@pytest.mark.cli
+def test_cli_test_crc_corrupted(capsys):
+    arcfile = os.path.join(testdata_path, "crc_corrupted.7z")
+    cli = py7zr.cli.Cli()
+    result = cli.run(["t", arcfile])
+    out, err = capsys.readouterr()
+    assert result == 1
+    assert "CRC error in member: src/scripts/py7zr" in out
+    assert "Bad 7zip file" in out
+
+
+@pytest.mark.cli
+def test_cli_test_solid_archive(capsys):
+    """A solid archive can be tested repeatedly through the same object path."""
+    arcfile = os.path.join(testdata_path, "solid.7z")
+    cli = py7zr.cli.Cli()
+    result = cli.run(["t", arcfile])
+    out, err = capsys.readouterr()
+    assert result == 0
+    assert "Everything is Ok" in out
+    assert "Blocks = 1" in out
+
+
+@pytest.mark.cli
 def test_cli_info(capsys):
     expected = py7zr.cli.Cli._get_version()
     if lzma.is_check_supported(lzma.CHECK_CRC64):

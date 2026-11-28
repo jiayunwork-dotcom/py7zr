@@ -1198,37 +1198,93 @@ class SevenZipFile(contextlib.AbstractContextManager):
                 for i, folder in enumerate(self.header.main_streams.unpackinfo.folders):
                     folder.decompressor = None
 
+    def _prepare_check(self) -> int:
+        """Reset worker and per-folder decoder state for an integrity check.
+
+        A solid folder keeps a single decompressor whose state is shared by all
+        of its members. Reusing the state left behind by a previous extraction
+        or check makes the second verification read the packed stream from its
+        middle with a decoder that already believes it reached end-of-stream,
+        so decoding stalls immediately. Remember the caller's source offset,
+        then reuse reset() to rewind the payload and install a fresh worker so
+        each check is independent and equivalent to opening the archive afresh.
+        """
+        saved_pos = self.fp.tell()
+        self.reset()
+        return saved_pos
+
+    def _finish_check(self, saved_pos: int) -> None:
+        """Restore the object state after an integrity check.
+
+        A check reads every packed stream from the payload start, so the
+        decoders it produced cannot serve a later extraction from another
+        offset. reset() drops them and reinstalls the pristine worker state
+        created at open() time, which makes a subsequent extraction identical
+        to one run on an object that was never checked. The caller's source
+        offset is then restored, including when the check raised mid-stream.
+        """
+        self.reset()
+        self.fp.seek(saved_pos)
+
     def test(self) -> bool | None:
-        self.fp.seek(self.afterheader)
-        self.worker = Worker(self.files, self.afterheader, self.header, self.mp)
-        crcs: list[int] | None = self.header.main_streams.packinfo.crcs
-        if crcs is None or len(crcs) == 0:
+        """Check the CRC32 records of the packed (compressed) streams.
+
+        Returns ``True`` when every declared packed-stream CRC matches,
+        ``False`` when at least one does not match, and ``None`` when the
+        archive stores no packed-stream CRC (e.g. an empty archive).
+        Only the compressed payload is read; nothing is decompressed.
+        """
+        if self.header.main_streams is None:
+            # An empty archive has no packed streams and therefore no CRC to
+            # check; leave the caller's stream position untouched.
             return None
-        packpos = self.afterheader + self.header.main_streams.packinfo.packpos
-        packsizes = self.header.main_streams.packinfo.packsizes
-        digestdefined = self.header.main_streams.packinfo.digestdefined
-        j = 0
-        for i, d in enumerate(digestdefined):
-            if d:
-                if self._read_digest(packpos, packsizes[i]) != crcs[j]:
-                    return False
-                j += 1
-            packpos += packsizes[i]
-        return True
+        saved_pos = self._prepare_check()
+        try:
+            packinfo = self.header.main_streams.packinfo
+            crcs: list[int] | None = packinfo.crcs
+            if crcs is None or len(crcs) == 0:
+                return None
+            # packpositions are offsets relative to the start of the payload
+            # (right after the signature header), so the absolute stream
+            # boundaries come from afterheader plus the header-parsed values.
+            packpositions = packinfo.packpositions
+            packsizes = packinfo.packsizes
+            digestdefined = packinfo.digestdefined
+            j = 0
+            for i, d in enumerate(digestdefined):
+                if d:
+                    packpos = self.afterheader + packpositions[i]
+                    if self._read_digest(packpos, packsizes[i]) != crcs[j]:
+                        return False
+                    j += 1
+            return True
+        finally:
+            self._finish_check(saved_pos)
 
     def testzip(self) -> str | None:
-        self.fp.seek(self.afterheader)
-        self.worker = Worker(self.files, self.afterheader, self.header, self.mp)
-        for f in self.files:
-            self.worker.register_filelike(f.id, None)
+        """Decompress every member into a null sink and verify member CRCs.
+
+        Returns the name of the first member whose content CRC does not match,
+        or ``None`` when every member is good, including empty archives which
+        have no members to verify. Decoding exceptions (such as
+        :class:`lzma.LZMAError` on corrupted data) are propagated unchanged;
+        only a locatable member CRC mismatch is reported as a return value.
+        """
+        saved_pos = self._prepare_check()
         try:
-            self.worker.extract(
-                self.fp, None, parallel=(not self.password_protected), skip_notarget=False
-            )  # TODO: print progress
-        except CrcError as crce:
-            return crce.args[2]
-        else:
-            return None
+            for f in self.files:
+                self.worker.register_filelike(f.id, None)
+            try:
+                # A passed-in stream has no file name to reopen, so the worker
+                # must consume the single source sequentially rather than
+                # spawning parallel readers that would open a second handle.
+                self.worker.extract(self.fp, None, parallel=False, skip_notarget=False)
+            except CrcError as crce:
+                return crce.args[2]
+            else:
+                return None
+        finally:
+            self._finish_check(saved_pos)
 
 
 # --------------------
@@ -1327,6 +1383,14 @@ class Worker:
                 folders = self.header.main_streams.unpackinfo.folders
                 positions = self.header.main_streams.packinfo.packpositions
                 empty_files = [f for f in self.files if f.emptystream]
+                # Parallel extraction hands the source name to worker threads
+                # that reopen their own file handle, so it is only possible
+                # when the source actually carries a name. A nameless seekable
+                # stream must be consumed sequentially from the single handle
+                # the caller gave us instead of failing or opening a second
+                # handle behind the caller's back.
+                if parallel and getattr(fp, "name", None) is None:
+                    parallel = False
                 if not parallel:
                     self.extract_single(fp, empty_files, path, 0, 0, q)
                     for i in range(numfolders):
@@ -1343,8 +1407,6 @@ class Worker:
                             skip_notarget=skip_notarget,
                         )
                 else:
-                    if getattr(fp, "name", None) is None:
-                        raise InternalError("Caught unknown variable status error")
                     filename: str = getattr(fp, "name", "")  # do not become "" but it is for type check.
                     self.extract_single(open(filename, "rb"), empty_files, path, 0, 0, q)
                     concurrent_tasks = []
